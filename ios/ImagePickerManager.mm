@@ -6,11 +6,26 @@
 #import <Photos/Photos.h>
 #import <PhotosUI/PhotosUI.h>
 #import <MobileCoreServices/MobileCoreServices.h>
+#import <objc/runtime.h>
+
+@interface RNImagePickerRequest : NSObject
+
+@property (nonatomic, assign) NSUInteger requestId;
+@property (nonatomic, copy) RCTResponseSenderBlock callback;
+@property (nonatomic, copy) NSDictionary *options;
+@property (nonatomic, assign) BOOL callbackInvoked;
+
+@end
+
+@implementation RNImagePickerRequest
+@end
 
 @interface ImagePickerManager ()
 
 @property (nonatomic, strong) RCTResponseSenderBlock callback;
 @property (nonatomic, copy) NSDictionary *options;
+@property (nonatomic, assign) NSUInteger nextRequestId;
+@property (nonatomic, assign) NSUInteger latestRequestId;
 
 @end
 
@@ -33,6 +48,7 @@ NSString *errOthers = @"others";
 RNImagePickerTarget target;
 
 BOOL photoSelected = NO;
+static void *RNImagePickerRequestKey = &RNImagePickerRequestKey;
 
 RCT_EXPORT_MODULE(ImagePicker)
 
@@ -64,12 +80,46 @@ RCT_EXPORT_METHOD(launchImageLibrary:(NSDictionary *)options callback:(RCTRespon
 }
 #endif
 
+- (RNImagePickerRequest *)createRequestWithOptions:(NSDictionary *)options callback:(RCTResponseSenderBlock)callback
+{
+    RNImagePickerRequest *request = [[RNImagePickerRequest alloc] init];
+    request.requestId = ++self.nextRequestId;
+    request.callback = callback;
+    request.options = [options copy];
+    self.latestRequestId = request.requestId;
+    return request;
+}
+
+- (RNImagePickerRequest *)requestForPicker:(UIViewController *)picker
+{
+    return objc_getAssociatedObject(picker, RNImagePickerRequestKey);
+}
+
+- (void)callCallbackForRequest:(RNImagePickerRequest *)request response:(NSArray *)response
+{
+    if (request == nil) {
+        return;
+    }
+
+    @synchronized (request) {
+        if (request.callbackInvoked) {
+            return;
+        }
+        request.callbackInvoked = YES;
+    }
+
+    if (request.requestId == self.latestRequestId) {
+        request.callback(response);
+    }
+}
+
 - (void)launchImagePicker:(NSDictionary *)options callback:(RCTResponseSenderBlock)callback
 {
+    RNImagePickerRequest *request = [self createRequestWithOptions:options callback:callback];
     self.callback = callback;
 
     if (target == camera && [ImagePickerUtils isSimulator]) {
-        self.callback(@[@{@"errorCode": errCameraUnavailable}]);
+        [self callCallbackForRequest:request response:@[@{@"errorCode": errCameraUnavailable}]];
         return;
     }
 
@@ -83,18 +133,19 @@ RCT_EXPORT_METHOD(launchImageLibrary:(NSDictionary *)options callback:(RCTRespon
             picker.delegate = self;
             picker.modalPresentationStyle = [RCTConvert UIModalPresentationStyle:options[@"presentationStyle"]];
             picker.presentationController.delegate = self;
+            objc_setAssociatedObject(picker, RNImagePickerRequestKey, request, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
-            if([self.options[@"includeExtra"] boolValue]) {
+            if([request.options[@"includeExtra"] boolValue]) {
 
                 [self checkPhotosPermissions:^(BOOL granted) {
                     if (!granted) {
-                        self.callback(@[@{@"errorCode": errPermission}]);
+                        [self callCallbackForRequest:request response:@[@{@"errorCode": errPermission}]];
                         return;
                     }
-                    [self showPickerViewController:picker];
+                    [self showPickerViewController:picker request:request];
                 }];
             } else {
-                [self showPickerViewController:picker];
+                [self showPickerViewController:picker request:request];
             }
 
             return;
@@ -121,7 +172,16 @@ RCT_EXPORT_METHOD(launchImageLibrary:(NSDictionary *)options callback:(RCTRespon
 
 - (void) showPickerViewController:(UIViewController *)picker
 {
+    [self showPickerViewController:picker request:nil];
+}
+
+- (void) showPickerViewController:(UIViewController *)picker request:(RNImagePickerRequest *)request
+{
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (request != nil && request.requestId != self.latestRequestId) {
+            return;
+        }
+
         UIViewController *root = RCTPresentedViewController();
         [root presentViewController:picker animated:YES completion:nil];
     });
@@ -156,9 +216,13 @@ NSData* extractImageData(UIImage* image){
 
 
 -(NSMutableDictionary *)mapImageToAsset:(UIImage *)image data:(NSData *)data phAsset:(PHAsset * _Nullable)phAsset {
+    return [self mapImageToAsset:image data:data phAsset:phAsset options:self.options target:target];
+}
+
+-(NSMutableDictionary *)mapImageToAsset:(UIImage *)image data:(NSData *)data phAsset:(PHAsset * _Nullable)phAsset options:(NSDictionary *)options target:(RNImagePickerTarget)requestTarget {
     NSString *fileType = [ImagePickerUtils getFileType:data];
-    if (target == camera) {
-        if ([self.options[@"saveToPhotos"] boolValue]) {
+    if (requestTarget == camera) {
+        if ([options[@"saveToPhotos"] boolValue]) {
             UIImageWriteToSavedPhotosAlbum(image, nil, nil, nil);
         }
         data = extractImageData(image);
@@ -167,11 +231,11 @@ NSData* extractImageData(UIImage* image){
     UIImage* newImage = image;
     if (![fileType isEqualToString:@"gif"]) {
         newImage = [ImagePickerUtils resizeImage:image
-                                     maxWidth:[self.options[@"maxWidth"] floatValue]
-                                    maxHeight:[self.options[@"maxHeight"] floatValue]];
+                                     maxWidth:[options[@"maxWidth"] floatValue]
+                                    maxHeight:[options[@"maxHeight"] floatValue]];
     }
 
-    float quality = [self.options[@"quality"] floatValue];
+    float quality = [options[@"quality"] floatValue];
     if (![image isEqual:newImage] || (quality >= 0 && quality < 1)) {
         if ([fileType isEqualToString:@"jpg"]) {
             data = UIImageJPEGRepresentation(newImage, quality);
@@ -187,7 +251,7 @@ NSData* extractImageData(UIImage* image){
     NSString *path = [[NSTemporaryDirectory() stringByStandardizingPath] stringByAppendingPathComponent:fileName];
     [data writeToFile:path atomically:YES];
 
-    if ([self.options[@"includeBase64"] boolValue]) {
+    if ([options[@"includeBase64"] boolValue]) {
         asset[@"base64"] = [data base64EncodedStringWithOptions:0];
     }
 
@@ -229,12 +293,16 @@ CGImagePropertyOrientation CGImagePropertyOrientationForUIImageOrientation(UIIma
 }
 
 -(NSMutableDictionary *)mapVideoToAsset:(NSURL *)url phAsset:(PHAsset * _Nullable)phAsset error:(NSError **)error {
+    return [self mapVideoToAsset:url phAsset:phAsset error:error options:self.options target:target];
+}
+
+-(NSMutableDictionary *)mapVideoToAsset:(NSURL *)url phAsset:(PHAsset * _Nullable)phAsset error:(NSError **)error options:(NSDictionary *)options target:(RNImagePickerTarget)requestTarget {
     NSString *fileName = [url lastPathComponent];
     NSString *path = [[NSTemporaryDirectory() stringByStandardizingPath] stringByAppendingPathComponent:fileName];
     NSURL *videoDestinationURL = [NSURL fileURLWithPath:path];
     NSString *fileExtension = [fileName pathExtension];
 
-    if ((target == camera) && [self.options[@"saveToPhotos"] boolValue]) {
+    if ((requestTarget == camera) && [options[@"saveToPhotos"] boolValue]) {
         UISaveVideoAtPathToSavedPhotosAlbum(url.path, nil, nil, nil);
     }
 
@@ -263,7 +331,7 @@ CGImagePropertyOrientation CGImagePropertyOrientationForUIImageOrientation(UIIma
 
     NSMutableDictionary *response = [[NSMutableDictionary alloc] init];
 
-    if([self.options[@"formatAsMp4"] boolValue] && ![fileExtension isEqualToString:@"mp4"]) {
+    if([options[@"formatAsMp4"] boolValue] && ![fileExtension isEqualToString:@"mp4"]) {
         NSURL *parentURL = [videoDestinationURL URLByDeletingLastPathComponent];
         NSString *path = [[parentURL.path stringByAppendingString:@"/"] stringByAppendingString:[[NSUUID UUID] UUIDString]];
         path = [path stringByAppendingString:@".mp4"];
@@ -497,6 +565,12 @@ CGImagePropertyOrientation CGImagePropertyOrientationForUIImageOrientation(UIIma
 
 - (void)presentationControllerDidDismiss:(UIPresentationController *)presentationController
 {
+    RNImagePickerRequest *request = [self requestForPicker:presentationController.presentedViewController];
+    if (request != nil) {
+        [self callCallbackForRequest:request response:@[@{@"didCancel": @YES}]];
+        return;
+    }
+
     self.callback(@[@{@"didCancel": @YES}]);
 }
 
@@ -507,16 +581,13 @@ CGImagePropertyOrientation CGImagePropertyOrientationForUIImageOrientation(UIIma
 
 - (void)picker:(PHPickerViewController *)picker didFinishPicking:(NSArray<PHPickerResult *> *)results API_AVAILABLE(ios(14))
 {
-    [picker dismissViewControllerAnimated:YES completion:nil];
+    RNImagePickerRequest *request = [self requestForPicker:picker];
 
-    if (photoSelected == YES) {
-        return;
-    }
-    photoSelected = YES;
+    [picker dismissViewControllerAnimated:YES completion:nil];
 
     if (results.count == 0) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            self.callback(@[@{@"didCancel": @YES}]);
+            [self callCallbackForRequest:request response:@[@{@"didCancel": @YES}]];
         });
         return;
     }
@@ -532,7 +603,7 @@ CGImagePropertyOrientation CGImagePropertyOrientationForUIImageOrientation(UIIma
         NSItemProvider *provider = result.itemProvider;
 
         // If include extra, we fetch the PHAsset, this required library permissions
-        if([self.options[@"includeExtra"] boolValue] && result.assetIdentifier != nil) {
+        if([request.options[@"includeExtra"] boolValue] && result.assetIdentifier != nil) {
             PHFetchResult* fetchResult = [PHAsset fetchAssetsWithLocalIdentifiers:@[result.assetIdentifier] options:nil];
             asset = fetchResult.firstObject;
         }
@@ -551,12 +622,12 @@ CGImagePropertyOrientation CGImagePropertyOrientationForUIImageOrientation(UIIma
                 NSData *data = [[NSData alloc] initWithContentsOfURL:url];
                 UIImage *image = [[UIImage alloc] initWithData:data];
 
-                assets[index] = [self mapImageToAsset:image data:data phAsset:asset];
+                assets[index] = [self mapImageToAsset:image data:data phAsset:asset options:request.options target:library];
                 dispatch_group_leave(completionGroup);
             }];
         } else if ([provider hasItemConformingToTypeIdentifier:(NSString *)kUTTypeMovie]) {
             [provider loadFileRepresentationForTypeIdentifier:(NSString *)kUTTypeMovie completionHandler:^(NSURL * _Nullable url, NSError * _Nullable error) {
-                NSDictionary *mappedAsset = [self mapVideoToAsset:url phAsset:asset error:nil];
+                NSDictionary *mappedAsset = [self mapVideoToAsset:url phAsset:asset error:nil options:request.options target:library];
                 if (nil != mappedAsset) {
                     assets[index] = mappedAsset;
                 }
@@ -572,7 +643,7 @@ CGImagePropertyOrientation CGImagePropertyOrientationForUIImageOrientation(UIIma
         //  mapVideoToAsset can fail and return nil, leaving asset NSNull.
         for (NSDictionary *asset in assets) {
             if ([asset isEqual:[NSNull null]]) {
-                self.callback(@[@{@"errorCode": errOthers}]);
+                [self callCallbackForRequest:request response:@[@{@"errorCode": errOthers}]];
                 return;
             }
         }
@@ -580,7 +651,7 @@ CGImagePropertyOrientation CGImagePropertyOrientationForUIImageOrientation(UIIma
         NSMutableDictionary *response = [[NSMutableDictionary alloc] init];
         [response setObject:assets forKey:@"assets"];
 
-        self.callback(@[response]);
+        [self callCallbackForRequest:request response:@[response]];
     });
 }
 
